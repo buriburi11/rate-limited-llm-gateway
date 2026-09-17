@@ -116,23 +116,7 @@ public class Gateway {
 
   
 
-
-            // Temporary test — remove when you start Part 3
-            String query = new String(request.body(), StandardCharsets.UTF_8);
-            String userId = request.headers().get("x-user-id");
-            String reply = "Parsed OK\nUser: " + userId + "\nQuery: " + query + "\n";
-
-            if (!request.path().equals("/chat")) {
-                writeResponse(client.getOutputStream(), 404, "Not Found", "Not found.\n");
-                return;
-            }
-            if (!request.method().equals("POST")) {
-                writeResponse(client.getOutputStream(), 405, "Method Not Allowed",
-                    "Use POST for /chat.\n", Map.of("Allow", "POST"));
-                return;
-            }
-            writeResponse(client.getOutputStream(), 200, "OK", reply);
-            //throw new UnsupportedOperationException("TODO: implement serve");
+            throw new UnsupportedOperationException("TODO: implement serve");
 
         } catch (RequestException exception) {
             writeSafely(client, 400, "Bad Request", exception.getMessage() + "\n");
@@ -319,7 +303,23 @@ public class Gateway {
     // decoded value by SECONDS_PER_WINDOW. Bound socket inactivity to 3 seconds.
     //
     private static long currentWindow() throws IOException {
-        throw new UnsupportedOperationException("TODO: implement currentWindow");
+
+        try (var socket = new Socket(BACKEND_HOST, TIME_PORT)){
+            socket.setSoTimeout(3000);
+
+            InputStream input = socket.getInputStream();
+            byte[] data = input.readNBytes(4);
+
+            if (data.length < 4){
+                throw new IOException("Sever only sent " + data.length + " bytes");
+            }
+
+            int signed = ByteBuffer.wrap(data).getInt();
+            long unsigned = Integer.toUnsignedLong(signed);
+            long window = unsigned / SECONDS_PER_WINDOW;
+            return window;
+        }
+        //throw new UnsupportedOperationException("TODO: implement currentWindow");
     }
 
     //`````````````````````````````````````````````````````````````````````
@@ -332,7 +332,70 @@ public class Gateway {
     // malformed records.
     //
     private static Tier lookupTier(String userId) throws IOException {
-        throw new UnsupportedOperationException("TODO: implement lookupTier");
+        try (var socket = new Socket(BACKEND_HOST, WHOIS_PORT)){
+            socket.setSoTimeout(3000);
+
+            OutputStream out = socket.getOutputStream();
+            InputStream input = socket.getInputStream();
+
+            // sending userID to WHOIS server.
+            out.write((userId + "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            out.flush();
+
+            // reading response from WHOIS server.
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[1024];
+            int bytesRead;
+            while ((bytesRead = input.read(chunk)) != -1){
+                buffer.write(chunk, 0, bytesRead);
+                if(buffer.size() > 8192){
+                    throw new IOException("WHOIS response too large");
+                }
+            }
+
+            // convert response to string for parsing
+            String response = buffer.toString(StandardCharsets.US_ASCII);
+
+            // checking for no such domain case
+            if (response.toLowerCase(Locale.ROOT).contains("no such domain:")){
+                return Tier.DEFAULT;
+            }
+
+            // Time to actually find the tier.
+            Tier tier = null;
+
+            // find colon to check for tier field
+            for (String line : response.lines().toList()){
+                int colon = line.indexOf(':');
+                if (colon < 0){
+                    continue; // skip malformed lines
+                }
+                // finding out the value field.
+                String field = line.substring(0, colon).trim();
+                String value = line.substring(colon + 1).trim();
+
+                if ("tier".equalsIgnoreCase(field)){
+                    if (tier != null){
+                        throw new IOException("WHOIS contains duplicate tier fields");
+                    }
+                    
+                    if ("DEFAULT".equalsIgnoreCase(value)){
+                        tier = Tier.DEFAULT;
+                    } else if ("REGISTERED".equalsIgnoreCase(value)){
+                        tier = Tier.REGISTERED;
+                    } else {
+                        throw new IOException("Invalid WHOIS tier: " + value);
+                    }
+                }
+            }
+
+            if (tier == null){
+                throw new IOException("WHOIS response does not have tier field.");
+            }
+
+            return tier;
+        }
+        //throw new UnsupportedOperationException("TODO: implement lookupTier");
     }
 
     //`````````````````````````````````````````````````````````````````````
