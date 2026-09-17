@@ -93,28 +93,49 @@ public class Gateway {
             IncomingRequest request = readRequest(client.getInputStream());
 
             // Use request, backends, and fllm to implement the behavior above.
-
-            // validate if requested path is not /chat
-            // ex /chat = go ahead, /yo = throw error 404
-            if (!"/chat".equals(request.path())) {
-                writeSafely(client, 404, "Not Found", "Not Found\n");
+            if (!request.path().equals("/chat")){
+                writeResponse(client.getOutputStream(), 404, "Not Found", "Not Found\n");
+                return;
+            }
+            if (!request.method().equals("POST")){
+                writeResponse(client.getOutputStream(), 405, "Method Not Allowed", "Use POST for /chat\n",
+                            Map.of("Allow", "POST"));
                 return;
             }
 
-            // validate if http request is only post, if not post send error
-            if(!"POST".equalsIgnoreCase(request.method())){
-                writeResponse(client.getOutputStream(), 405, "method not allowed", "Use POST for /chat\n", Map.of("Allow", "POST"));
-                return;
-            }
-
-            // check for valid x-user-id
             String userID = request.headers().get("x-user-id");
+            long window = currentWindow();
+            String key = "usage:" + window + ":" + userID;
 
-            if(userID == null || userID.isBlank()){
-                throw new RequestException("X-User-ID is missing a header");
+            var tierFuture = backends.submit(() -> lookupTier(userID));
+            var attemptFuture = backends.submit(() -> increment(key));
+
+            Tier tier;
+            long attempt;
+
+            try {
+                tier = tierFuture.get();
+                attempt = attemptFuture.get();
+            }   catch (ExecutionException e) {
+                tierFuture.cancel(true);
+                attemptFuture.cancel(true);
+                throw new IOException("Backend call failed", e.getCause());
+            }   catch (InterruptedException e) {
+                tierFuture.cancel(true);
+                attemptFuture.cancel(true);
+                Thread.currentThread().interrupt();
+                throw new IOException("Backend call interrupted", e);
             }
 
-  
+            long limit = (tier == Tier.REGISTERED) ? REGISTERED_LIMIT : DEFAULT_LIMIT;
+            if (attempt > limit){
+                writeResponse(client.getOutputStream(), 429, "Too Many Requests", "Rate Limit Exceeded for " + userID + "\n");
+                return;
+            }
+
+            String query = new String(request.body(), StandardCharsets.UTF_8);
+            String response = fllm.query(query);
+            writeResponse(client.getOutputStream(), 200, "OK", response + "\n");
 
             throw new UnsupportedOperationException("TODO: implement serve");
 
@@ -408,7 +429,35 @@ public class Gateway {
     // and do not use GET plus SET.
     //
     private static long increment(String key) throws IOException {
-        throw new UnsupportedOperationException("TODO: implement increment");
+        try (var socket = new Socket(BACKEND_HOST, REDIS_PORT)){
+            socket.setSoTimeout(3000);
+
+            OutputStream out = socket.getOutputStream();
+            InputStream in = socket.getInputStream();
+            
+            String command = "*2\r\n"
+                + "$4\r\n"
+                + "INCR\r\n"
+                + "$" + key.length() + "\r\n"
+                + key + "\r\n";
+
+            // encode command into bytes using US_ASCII charset and send to redis backend.
+            out.write(command.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            // read response from redis backend.
+            String response = readBackendLine(in);
+            if (!response.startsWith(":")){
+                throw new IOException("Redis reponse is not an integer: " + response);
+            }
+            // redis returns ":n" where n is an integer.
+            try {
+                return Long.parseLong(response.substring(1));
+            } catch (NumberFormatException e) {
+                throw new IOException("Redis response is not a valid integer: " + response);
+            }
+        }
+        //throw new UnsupportedOperationException("TODO: implement increment");
     }
 
     //`````````````````````````````````````````````````````````````````````
