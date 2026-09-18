@@ -103,6 +103,7 @@ public class Gateway {
                 return;
             }
 
+            // Get userID from header and construct key for redis.
             String userID = request.headers().get("x-user-id");
             long window = currentWindow();
             String key = "usage:" + window + ":" + userID;
@@ -137,7 +138,6 @@ public class Gateway {
             String response = fllm.query(query);
             writeResponse(client.getOutputStream(), 200, "OK", response + "\n");
 
-            throw new UnsupportedOperationException("TODO: implement serve");
 
         } catch (RequestException exception) {
             writeSafely(client, 400, "Bad Request", exception.getMessage() + "\n");
@@ -340,7 +340,6 @@ public class Gateway {
             long window = unsigned / SECONDS_PER_WINDOW;
             return window;
         }
-        //throw new UnsupportedOperationException("TODO: implement currentWindow");
     }
 
     //`````````````````````````````````````````````````````````````````````
@@ -541,7 +540,7 @@ public class Gateway {
         headers.toString().getBytes(StandardCharsets.US_ASCII));
         output.write(bodyBytes);
         output.flush();
-        throw new UnsupportedOperationException("TODO: implement writeResponse");
+        //throw new UnsupportedOperationException("TODO: implement writeResponse");
     }
 
     //`````````````````````````````````````````````````````````````````````
