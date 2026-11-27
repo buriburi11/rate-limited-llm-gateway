@@ -89,50 +89,60 @@ public class Gateway {
     //
     private static void serve(Socket client, ExecutorService backends, FakeLLMClient fllm) {
         try {
+            // 5 second inactivity for client.
             client.setSoTimeout(5_000);
             IncomingRequest request = readRequest(client.getInputStream());
 
             // Use request, backends, and fllm to implement the behavior above.
-
-            // validate if requested path is not /chat
-            // ex /chat = go ahead, /yo = throw error 404
-            if (!"/chat".equals(request.path())) {
-                writeSafely(client, 404, "Not Found", "Not Found\n");
+            if (!request.path().equals("/chat")){
+                writeResponse(client.getOutputStream(), 404, "Not Found", "Not Found\n");
+                return;
+            }
+            if (!request.method().equals("POST")){
+                writeResponse(client.getOutputStream(), 405, "Method Not Allowed", "Use POST for /chat\n",
+                            Map.of("Allow", "POST"));
                 return;
             }
 
-            // validate if http request is only post, if not post send error
-            if(!"POST".equalsIgnoreCase(request.method())){
-                writeResponse(client.getOutputStream(), 405, "method not allowed", "Use POST for /chat\n", Map.of("Allow", "POST"));
-                return;
-            }
-
-            // check for valid x-user-id
+            // Get userID from header and construct key for redis.
             String userID = request.headers().get("x-user-id");
+            long window = currentWindow();
+            String key = "usage:" + window + ":" + userID;
 
-            if(userID == null || userID.isBlank()){
-                throw new RequestException("X-User-ID is missing a header");
+            // Run WHOIS and Redis concurrently using the backends executor
+            var tierFuture = backends.submit(() -> lookupTier(userID));
+            var attemptFuture = backends.submit(() -> increment(key));
+
+            // Wait for both futures to complete and handle exceptions.
+            Tier tier;
+            long attempt;
+
+            try {
+                tier = tierFuture.get();
+                attempt = attemptFuture.get();
+            }   catch (ExecutionException e) {
+                tierFuture.cancel(true);
+                attemptFuture.cancel(true);
+                throw new IOException("Backend call failed", e.getCause());
+            }   catch (InterruptedException e) {
+                tierFuture.cancel(true);
+                attemptFuture.cancel(true);
+                Thread.currentThread().interrupt();
+                throw new IOException("Backend call interrupted", e);
             }
 
-  
+            // Rate limiting.
+            long limit = (tier == Tier.REGISTERED) ? REGISTERED_LIMIT : DEFAULT_LIMIT;
+            if (attempt > limit){
+                writeResponse(client.getOutputStream(), 429, "Too Many Requests", "Rate Limit Exceeded for " + userID + "\n");
+                return;
+            }
 
-
-            // Temporary test — remove when you start Part 3
+            // Query the fLLM and return response.
             String query = new String(request.body(), StandardCharsets.UTF_8);
-            String userId = request.headers().get("x-user-id");
-            String reply = "Parsed OK\nUser: " + userId + "\nQuery: " + query + "\n";
+            String response = fllm.query(query);
+            writeResponse(client.getOutputStream(), 200, "OK", response + "\n");
 
-            if (!request.path().equals("/chat")) {
-                writeResponse(client.getOutputStream(), 404, "Not Found", "Not found.\n");
-                return;
-            }
-            if (!request.method().equals("POST")) {
-                writeResponse(client.getOutputStream(), 405, "Method Not Allowed",
-                    "Use POST for /chat.\n", Map.of("Allow", "POST"));
-                return;
-            }
-            writeResponse(client.getOutputStream(), 200, "OK", reply);
-            //throw new UnsupportedOperationException("TODO: implement serve");
 
         } catch (RequestException exception) {
             writeSafely(client, 400, "Bad Request", exception.getMessage() + "\n");
@@ -156,8 +166,10 @@ public class Gateway {
     // body bytes to read. Return immutable headers in an IncomingRequest.
     //
     private static IncomingRequest readRequest(InputStream input) throws IOException {
+        // array to allow readLine to update consumes bytes count across multiple calls
         int[] consumed = {0};
 
+        // read request line and split the method, path, and version.
         String requestLine = readLine(input, consumed);
         String[] parts = requestLine.split(" ", -1);
 
@@ -172,10 +184,12 @@ public class Gateway {
         String path = parts[1];
         String version = parts[2];
 
+        // validate http version.
         if (!"HTTP/1.1".equals(version)){
             throw new RequestException("Invalid HTTP version.");
         }
 
+        // read headers until empty line is encountered, store them in a map.
         Map<String, String> headers = new HashMap<>();
 
         while(true){
@@ -184,6 +198,7 @@ public class Gateway {
                 break;
             }
 
+            // validate header line and split into name and value.
             int colon = line.indexOf(':');
             if(colon < 0){
                 throw new RequestException("Malformed header line");
@@ -201,15 +216,18 @@ public class Gateway {
             headers.put(name, value);
         }
 
+        // validate x-user-id header.
         String userID = headers.get("x-user-id");
         if (userID == null){
             throw new RequestException("Missing x-user-id header");
         }
 
+        // validate userID format.
         if (!userID.matches("[A-Za-z0-9._-]{1,64}")){
-        throw new UnsupportedOperationException("Invalid x-user-id format");
+        throw new RequestException("Invalid x-user-id format");
         }
 
+        // validate content-type header.
         String contentType = headers.get("content-type");
         if(contentType == null){
             throw new RequestException("Missing content-type header");
@@ -286,6 +304,8 @@ public class Gateway {
     var line = new ByteArrayOutputStream();
     while (true) {
         int b = input.read();
+
+        // check for EOF, update consumed bytes, enforce header limit.
         if (b == -1) {
             throw new RequestException("Unexpected end of request");
         }
@@ -299,16 +319,21 @@ public class Gateway {
                 throw new RequestException("CR not followed by LF");
             }
         consumed[0]++;
+
         // don't need to re-check limit for this one byte
         return line.toString(StandardCharsets.US_ASCII);
         }
+
+        // check for bare LF
         if (b == '\n') {
             throw new RequestException("Bare LF in request header");
         }
+
+        // append byte to line buffer
         line.write(b);
-}
+        }
         
-        //throw new UnsupportedOperationException("TODO: implement readLine");
+
     }
 
     //`````````````````````````````````````````````````````````````````````
@@ -319,7 +344,24 @@ public class Gateway {
     // decoded value by SECONDS_PER_WINDOW. Bound socket inactivity to 3 seconds.
     //
     private static long currentWindow() throws IOException {
-        throw new UnsupportedOperationException("TODO: implement currentWindow");
+
+        // Connect to Time service and read 4 bytes
+        try (var socket = new Socket(BACKEND_HOST, TIME_PORT)){
+            socket.setSoTimeout(3000);
+
+            InputStream input = socket.getInputStream();
+            byte[] data = input.readNBytes(4);
+
+            if (data.length < 4){
+                throw new IOException("Sever only sent " + data.length + " bytes");
+            }
+
+            // Conver 4 bytes to unsigned long and divide by seconds per window
+            int signed = ByteBuffer.wrap(data).getInt();
+            long unsigned = Integer.toUnsignedLong(signed);
+            long window = unsigned / SECONDS_PER_WINDOW;
+            return window;
+        }
     }
 
     //`````````````````````````````````````````````````````````````````````
@@ -332,7 +374,71 @@ public class Gateway {
     // malformed records.
     //
     private static Tier lookupTier(String userId) throws IOException {
-        throw new UnsupportedOperationException("TODO: implement lookupTier");
+        try (var socket = new Socket(BACKEND_HOST, WHOIS_PORT)){
+            socket.setSoTimeout(3000);
+
+            OutputStream out = socket.getOutputStream();
+            InputStream input = socket.getInputStream();
+
+            // sending userID to WHOIS server.
+            out.write((userId + "\r\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            out.flush();
+
+            // reading response from WHOIS server.
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[1024];
+            int bytesRead;
+            while ((bytesRead = input.read(chunk)) != -1){
+                buffer.write(chunk, 0, bytesRead);
+                if(buffer.size() > 8192){
+                    throw new IOException("WHOIS response too large");
+                }
+            }
+
+            // convert response to string for parsing
+            String response = buffer.toString(StandardCharsets.US_ASCII);
+
+            // checking for no such domain case
+            if (response.toLowerCase(Locale.ROOT).contains("no such domain:")){
+                return Tier.DEFAULT;
+            }
+
+            // Time to actually find the tier.
+            Tier tier = null;
+
+            // find colon to check for tier field
+            for (String line : response.lines().toList()){
+                int colon = line.indexOf(':');
+                if (colon < 0){
+                    continue; // skip malformed lines
+                }
+                // finding out the value field.
+                String field = line.substring(0, colon).trim();
+                String value = line.substring(colon + 1).trim();
+
+                // check if the field is "tier" and process it accordingly.
+                if ("tier".equalsIgnoreCase(field)){
+                    if (tier != null){
+                        throw new IOException("WHOIS contains duplicate tier fields");
+                    }
+                    
+                    if ("DEFAULT".equalsIgnoreCase(value)){
+                        tier = Tier.DEFAULT;
+                    } else if ("REGISTERED".equalsIgnoreCase(value)){
+                        tier = Tier.REGISTERED;
+                    } else {
+                        throw new IOException("Invalid WHOIS tier: " + value);
+                    }
+                }
+            }
+
+            if (tier == null){
+                throw new IOException("WHOIS response does not have tier field.");
+            }
+
+            return tier;
+        }
+        //throw new UnsupportedOperationException("TODO: implement lookupTier");
     }
 
     //`````````````````````````````````````````````````````````````````````
@@ -345,7 +451,36 @@ public class Gateway {
     // and do not use GET plus SET.
     //
     private static long increment(String key) throws IOException {
-        throw new UnsupportedOperationException("TODO: implement increment");
+        try (var socket = new Socket(BACKEND_HOST, REDIS_PORT)){
+            socket.setSoTimeout(3000);
+
+            OutputStream out = socket.getOutputStream();
+            InputStream in = socket.getInputStream();
+            
+            // send INCR command to redis backend using resp2 protocol.
+            String command = "*2\r\n"
+                + "$4\r\n"
+                + "INCR\r\n"
+                + "$" + key.length() + "\r\n"
+                + key + "\r\n";
+
+            // encode command into bytes using US_ASCII charset and send to redis backend.
+            out.write(command.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            // read response from redis backend.
+            String response = readBackendLine(in);
+            if (!response.startsWith(":")){
+                throw new IOException("Redis reponse is not an integer: " + response);
+            }
+            // redis returns ":n" where n is an integer.
+            try {
+                return Long.parseLong(response.substring(1));
+            } catch (NumberFormatException e) {
+                throw new IOException("Redis response is not a valid integer: " + response);
+            }
+        }
+        //throw new UnsupportedOperationException("TODO: implement increment");
     }
 
     //`````````````````````````````````````````````````````````````````````
@@ -400,8 +535,8 @@ public class Gateway {
     private static void writeResponse(OutputStream output, int status, String reason, String body,
                                        Map<String, String> extraHeaders) throws IOException {
         
+        // convert body to bytes using UTF-8 encoding.
         byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
-
         var headers = new StringBuilder();
 
         headers.append("HTTP/1.1 ")
@@ -429,7 +564,6 @@ public class Gateway {
         headers.toString().getBytes(StandardCharsets.US_ASCII));
         output.write(bodyBytes);
         output.flush();
-        throw new UnsupportedOperationException("TODO: implement writeResponse");
     }
 
     //`````````````````````````````````````````````````````````````````````
