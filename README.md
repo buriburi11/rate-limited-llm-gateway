@@ -6,7 +6,7 @@ A concurrent HTTP/1.1 gateway, written in Java 21, that sits in front of a langu
 2. queries a WHOIS registry for the caller's tier and atomically increments the caller's counter in Redis, both **concurrently**,
 3. then either forwards the query to the model or returns `429 Too Many Requests`.
 
-The gateway is a server to the client and a client to four backends, each speaking a different wire protocol: raw 4-byte binary, CRLF text, RESP2 and HTTP/JSON. It uses no libraries; every protocol is framed by hand over `java.net.Socket`.
+The gateway is a server to the client and a client to four backends, each speaking a different wire protocol: raw 4-byte binary, CRLF text, RESP2 and HTTP/JSON. It uses no libraries. I wrote the HTTP/1.1 parsing and the Time, WHOIS and Redis clients by hand over `java.net.Socket`; the model client was provided.
 
 ```text
 client ──HTTP/1.1──▶ Gateway ──TCP──▶ Time   (RFC 868, 4 bytes, big-endian, unsigned)
